@@ -1,4 +1,4 @@
-"""Airflow DAG that validates Actives files and routes them to outcome folders."""
+"""End-to-end Airflow DAG that validates, routes, and loads Actives files."""
 
 import logging  # Lets each task write clear progress and count messages to Airflow logs.
 import sys
@@ -35,6 +35,7 @@ from minio_file_handler import (  # Import the small S3 operations used by the v
     list_objects,
     move_object,
 )
+from task2_loader import add_raw_table_loader_task, create_doris_tables_task
 from task1_config import (  # Load runtime paths and shared outcome roots from one config module.
     LEGACY_REJECTED_ROOT_PREFIX,
     LEGACY_VALIDATED_ROOT_PREFIX,
@@ -86,21 +87,26 @@ def _prepare_landing_object(
 
 
 @dag(
-    dag_id="actives_file_validation",  # This is the name to search for in Airflow's DAG list.
+    dag_id="end_to_end_etl_working_dag",
+    dag_display_name="End to end ETL working dag",
     description=(
-        "Validate Actives feed files, audit validation results in Doris, and route outcome files."
+        "Validate and route Actives files, then load validated and rejected rows into Doris."
     ),
     start_date=datetime(2025, 1, 1, tz="UTC"),  # Airflow will consider this DAG eligible to run from this date.
     schedule=None,  # Run only when a user triggers it manually.
     catchup=False,  # Do not create runs for every missed day when Airflow starts later.
     max_active_runs=1,  # Prevent overlapping batches from racing over the same landing objects.
+    is_paused_upon_creation=False,
     default_args={"owner": "SSS", "retries": 2},  # Retry task-level service failures up to two times.
-    tags=["assessment", "actives", "validation"],  # Add searchable labels in the Airflow UI.
+    tags=["assessment", "actives", "validation", "doris"],
 )
-def actives_file_validation():
+def end_to_end_etl_working_dag():
     @task(task_id="check_landing_files")
-    def check_landing_files() -> int:
+    def check_landing_files(tables_ready: bool) -> int:
         """Check the landing prefix and log a friendly message when it is empty."""
+        if not tables_ready:
+            raise AirflowException("Doris tables were not initialized.")
+
         config = get_task1_config()  # Read the non-secret bucket and prefix settings for this environment.
         s3_client = create_minio_client()  # Get MinIO endpoint and credentials from the Airflow Connection.
         landing_objects = list_objects(
@@ -566,10 +572,15 @@ def actives_file_validation():
         LOGGER.info("Rejected files in this run: %s", count)  # Show the result in this task's Airflow log.
         return count  # Save the count as this task's XCom result for the Airflow UI.
 
-    landing_file_count = check_landing_files()  # Check landing before validating and routing files.
+    tables_ready = create_doris_tables_task()
+    landing_file_count = check_landing_files(tables_ready)
     validation_summary = validate_and_reject(landing_file_count)  # Validate before loading.
-    report_verified_count(validation_summary)  # Create a downstream task that reports the verified count.
-    report_rejected_count(validation_summary)  # Create a downstream task that reports the rejected count.
+    verified_count = report_verified_count(validation_summary)
+    rejected_count = report_rejected_count(validation_summary)
+    add_raw_table_loader_task(
+        tables_ready,
+        upstream_tasks=(verified_count, rejected_count),
+    )
 
 
-actives_file_validation_dag = actives_file_validation()
+end_to_end_etl_working_dag_instance = end_to_end_etl_working_dag()

@@ -8,8 +8,8 @@ Project Contents
 
 Your Astro project contains the following files and folders:
 
-- `dags/exampledag.py`: Coordinates the `actives_file_validation` batch.
-- `dags/task2_loader.py`: Defines the separately triggerable `actives_raw_table_loader` DAG.
+- `dags/main_dag.py`: Defines the manually triggered end-to-end Actives ETL DAG.
+- `dags/task2_loader.py`: Supplies Doris table-creation and loading tasks to that DAG.
 - `dags/minio_connection.py`: Creates an S3 client from the `minio_default` Airflow connection.
 - `dags/file_validation.py`: Checks file names, CSV structure, encoding, and sequence numbers.
 - `dags/minio_file_handler.py`: Lists, downloads, hashes, and moves MinIO objects.
@@ -50,19 +50,20 @@ Contact
 
 The Astronomer CLI is maintained with love by the Astronomer team. To report a bug or suggest a change, reach out to our support.
 
-Task 1: Actives file validation
+End-to-end ETL working DAG
 ===============================
 
 ### What the workflow does
 
-The `actives_file_validation` DAG processes objects in bucket `crushftp` under `mediation/landing/`. It runs only when triggered manually from the Airflow UI; starting the local Astro environment does not schedule a run. It only reads new source files from `landing/`; already moved files are not read again as input.
+The `end_to_end_etl_working_dag` DAG (shown in Airflow as **End to end ETL working dag**) processes objects in bucket `crushftp` under `mediation/landing/`, validates and routes them, then loads the outcomes into Doris. It runs only when triggered manually from the Airflow UI; starting the local Astro environment does not schedule a run. It only reads new source files from `landing/`; already moved files are not read again as input.
 
-The Task 1 DAG has four visible Airflow tasks:
+The tasks run in this order:
 
-1. `check_landing_files` lists the landing prefix and logs `No files found in the provided path: ...` when it is empty.
-2. `validate_and_reject` checks the landing prefix again immediately before processing, validates each file, audits its eight checks, and moves it to the correct destination.
-3. `verified_count` logs and returns the number newly accepted in this run.
-4. `rejected_count` logs and returns the number rejected in this run.
+1. `ensure_doris_tables` creates the audit and raw tables before validation starts.
+2. `check_landing_files` lists the landing prefix and logs `No files found in the provided path: ...` when it is empty.
+3. `validate_and_reject` checks the landing prefix again immediately before processing, validates each file, audits its eight checks, and moves it to the correct destination.
+4. `verified_count` and `rejected_count` report this run's outcomes.
+5. `load_raw_table` starts only after both count tasks succeed, then loads validated and rejected outcomes into Doris.
 
 The check task passes only a small object count to the validator through Airflow XCom; it does not pass a potentially large file listing. The two count tasks receive the summary from `validate_and_reject` through XCom. These are per-run counts, not totals of every object already stored in the outcome folders. Their values appear in each task's log and XCom result.
 
@@ -104,12 +105,12 @@ The local `airflow_settings.yaml` defines the `minio_default` AWS connection for
 
 Fixed assessment rules, such as the filename pattern, expected header, CSV delimiter, and chunk sizes, are Python constants in the helper modules. Environment-specific paths and bucket name are stored in the Airflow Variable `actives_file_validation_config` as JSON and can be edited under **Admin → Variables**. The MinIO endpoint and API credentials belong in the Airflow Connection `minio_default`; credentials must not be placed in Variables or source code. Airflow Variables are loaded at task runtime rather than while the scheduler parses the DAG.
 
-To run the workflow, start the local Astro environment with `astro dev start` and import the local MinIO/Doris connections and variable with `astro dev object import`. On the first run, trigger `actives_raw_table_loader` once to create the Doris tables. Then trigger `actives_file_validation` for Task 1, followed by `actives_raw_table_loader` to load its validated and rejected outcomes.
+To run the workflow, start the local Astro environment with `astro dev start`, import the local MinIO/Doris connections and variable with `astro dev object import`, then trigger `end_to_end_etl_working_dag` once. The DAG creates the Doris tables, completes file validation and routing, and then loads the results.
 
-Task 2: Doris raw-table loader
+Task 2: Doris raw-table loading
 ==============================
 
-Task 2 is a separate, manually triggered Airflow DAG named `actives_raw_table_loader`. It scans both Task 1 outcome prefixes. Validated files are parsed as the assessment's 46-column semicolon CSV feed (`.csv` and `.csv.gz`) and accepted rows go to `raw_actives_daily`. Rows with missing `iccid`, missing `customernumber`, or empty/zero `companyid` go to `raw_actives_daily_rejected` with the assessment reason code and original row values. Task 1 rejected files are also represented in `raw_actives_daily_rejected`: parseable files contribute each original row with a `FILE_REJECTED_<reason>` code, while unreadable files or files with a different header/row shape get one file-level record with `row_number=0`. A bad file is logged and isolated; the DAG continues through the remaining files, then raises so Airflow can retry failures.
+The `load_raw_table` task is the final stage of `end_to_end_etl_working_dag`. It scans both Task 1 outcome prefixes. Validated files are parsed as the assessment's 46-column semicolon CSV feed (`.csv` and `.csv.gz`) and accepted rows go to `raw_actives_daily`. Rows with missing `iccid`, missing `customernumber`, or empty/zero `companyid` go to `raw_actives_daily_rejected` with the assessment reason code and original row values. Task 1 rejected files are also represented in `raw_actives_daily_rejected`: parseable files contribute each original row with a `FILE_REJECTED_<reason>` code, while unreadable files or files with a different header/row shape get one file-level record with `row_number=0`. A bad file is logged and isolated; the task continues through the remaining files, then raises so Airflow can retry failures.
 
 The Task 1 validation DAG validates and routes files in MinIO and records file outcomes and individual checks in Doris. The Task 2 loader creates and uses these tables in the Doris database selected by the Airflow connection:
 
@@ -127,7 +128,7 @@ The Task 1 validation DAG validates and routes files in MinIO and records file o
 
 The local `airflow_settings.yaml` defines `doris_default` from the provided connection sheet: host `34.130.209.7`, mapped MySQL-client port `31545`, username `root`, an empty password because the sheet leaves that field blank, and Schema `SSS_assessment_db`. Doris rejected `SSS assessment db` as an invalid database name, so spaces are replaced with underscores. The connection creates this database with `CREATE DATABASE IF NOT EXISTS` before selecting it. The account needs permission to create the database and five tables and insert/update their rows. Doris accepts MySQL protocol clients (the FE's default in-cluster query port is `9030`); this project uses PyMySQL. The dependency is in `requirements.txt`, so rebuild/restart the Astro environment after changing requirements.
 
-The manually triggered Task 2 loader DAG has an `ensure_doris_tables` task that applies [include/doris_tables.sql](include/doris_tables.sql) with `CREATE TABLE IF NOT EXISTS`. Run it before the validation DAG the first time, because Task 1 writes validation audit records directly to Doris. The tables use one replica, matching the assessment's supplied DDL; change that property in the SQL file if the cluster requires a different replication count. Doris requires unique-key columns at the start of a table definition, so `iccid` is first in the raw table while all assessment fields remain available by name.
+The end-to-end DAG begins with `ensure_doris_tables`, which applies [include/doris_tables.sql](include/doris_tables.sql) with `CREATE TABLE IF NOT EXISTS`. This makes the audit tables available before Task 1 writes its validation records. The tables use one replica, matching the assessment's supplied DDL; change that property in the SQL file if the cluster requires a different replication count. Doris requires unique-key columns at the start of a table definition, so `iccid` is first in the raw table while all assessment fields remain available by name.
 
 ### Ordered Doris results
 

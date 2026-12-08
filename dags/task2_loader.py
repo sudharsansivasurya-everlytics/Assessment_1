@@ -1,4 +1,4 @@
-"""Manually triggered DAG that loads Task 1's outcome files into Doris."""
+"""Task definitions for loading Task 1's outcome files into Doris."""
 
 import logging
 import sys
@@ -9,8 +9,7 @@ if DAGS_DIRECTORY not in sys.path:
     sys.path.insert(0, DAGS_DIRECTORY)
 
 from airflow.exceptions import AirflowException
-from airflow.sdk import dag, get_current_context, task
-from pendulum import datetime
+from airflow.sdk import get_current_context, task
 
 from doris_connection import create_doris_client
 from doris_loader import (
@@ -25,20 +24,12 @@ from task1_config import get_task1_config
 LOGGER = logging.getLogger(__name__)
 
 
-@dag(
-    dag_id="actives_raw_table_loader",
-    description="Load validated and rejected Actives files from MinIO into Doris raw and reject tables.",
-    start_date=datetime(2025, 1, 1, tz="UTC"),
-    schedule=None,
-    catchup=False,
-    max_active_runs=1,
-    default_args={"owner": "SSS", "retries": 2},
-    tags=["assessment", "actives", "doris", "task-2"],
-)
-def actives_raw_table_loader():
+def create_doris_tables_task():
+    """Create Doris tables before validation begins in the end-to-end DAG."""
+
     @task(task_id="ensure_doris_tables")
     def create_doris_tables() -> bool:
-        """Create the requested Doris tables before the standalone load starts."""
+        """Create the audit and raw tables used by both ETL stages."""
         doris_connection = create_doris_client()
         try:
             table_names = ensure_doris_tables(doris_connection)
@@ -46,6 +37,12 @@ def actives_raw_table_loader():
         finally:
             doris_connection.close()
         return True
+
+    return create_doris_tables()
+
+
+def add_raw_table_loader_task(tables_ready, upstream_tasks):
+    """Add the Doris load after all validation summary tasks have completed."""
 
     @task(task_id="load_raw_table")
     def load_raw_table(tables_ready: bool) -> dict:
@@ -96,8 +93,7 @@ def actives_raw_table_loader():
             )
         return summary
 
-    tables_ready = create_doris_tables()
-    load_raw_table(tables_ready)
-
-
-actives_raw_table_loader_dag = actives_raw_table_loader()
+    loader_task = load_raw_table(tables_ready)
+    for upstream_task in upstream_tasks:
+        upstream_task >> loader_task
+    return loader_task
