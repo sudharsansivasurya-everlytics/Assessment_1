@@ -65,7 +65,7 @@ REJECT_INSERT_COLUMNS = (
 
 
 def ensure_doris_tables(connection) -> list[str]:
-    """Create the three Task 2 tables in the database selected by doris_default."""
+    """Create the five requested tables in the database selected by doris_default."""
     ddl_path = Path(__file__).resolve().parents[1] / "include" / "doris_tables.sql"
     ddl_text = ddl_path.read_text(encoding="utf-8")
     statements = [
@@ -86,10 +86,112 @@ def ensure_doris_tables(connection) -> list[str]:
         for statement in cleaned_statements:
             cursor.execute(statement)
     return [
+        "actives_file_validation_audit",
+        "actives_task1_validation_audit",
         "actives_file_load_audit",
         "raw_actives_daily",
         "raw_actives_daily_rejected",
     ]
+
+
+def make_file_validation_id(dag_run_id: str, attempt_number: int, source_file_key: str) -> str:
+    """Build a stable ID for one file-validation attempt."""
+    raw_value = f"{dag_run_id}\0{attempt_number}\0{source_file_key}".encode("utf-8")
+    return hashlib.sha256(raw_value).hexdigest()
+
+
+def upsert_file_validation_audit(cursor, record: dict) -> None:
+    """Upsert one validation outcome using the requested audit-table columns."""
+    columns = (
+        "file_name",
+        "status",
+        "reject_reason",
+        "region",
+        "instance_num",
+        "sequence_num",
+        "file_timestamp",
+        "content_sha256",
+        "file_size_bytes",
+        "source_key",
+        "destination_key",
+        "details",
+        "processed_a",
+    )
+    filename_match = FILENAME_PATTERN.fullmatch(record.get("file_name", ""))
+    file_timestamp = None
+    if filename_match:
+        try:
+            file_timestamp = datetime.strptime(filename_match.group("timestamp"), "%Y%m%d%H%M%S")
+        except ValueError:
+            pass
+
+    status = record.get("status")
+    details = record.get("error_message") or record.get("details")
+    if not details:
+        details = f"Validation outcome: {status or 'unknown'}."
+    values = {
+        "file_name": record.get("file_name"),
+        "status": status,
+        "reject_reason": record.get("rejection_reason"),
+        "region": filename_match.group("region") if filename_match else None,
+        "instance_num": filename_match.group("instance") if filename_match else None,
+        "sequence_num": filename_match.group("sequence") if filename_match else None,
+        "file_timestamp": file_timestamp,
+        "content_sha256": record.get("sha256"),
+        "file_size_bytes": record.get("file_size"),
+        "source_key": record.get("source_file_key"),
+        "destination_key": record.get("destination_key"),
+        "details": details,
+        "processed_a": record.get("completed_at") or record.get("started_at"),
+    }
+    placeholders = ", ".join(["%s"] * len(columns))
+    sql = (
+        f"INSERT INTO actives_file_validation_audit ({', '.join(columns)}) "
+        f"VALUES ({placeholders})"
+    )
+    cursor.execute(sql, tuple(values[column] for column in columns))
+
+
+def insert_task1_validation_checks(
+    cursor,
+    validation_id: str,
+    source_file_key: str,
+    file_name: str,
+    dag_run_id: str,
+    check_results: list[dict],
+    checked_at: datetime,
+) -> None:
+    """Append one auditable row for each ordered Task 1 rule check."""
+    rows = []
+    for result in check_results:
+        check_number = int(result["check_number"])
+        audit_id = hashlib.sha256(
+            f"{validation_id}\0{check_number}".encode("utf-8")
+        ).hexdigest()
+        rows.append(
+            (
+                audit_id,
+                validation_id,
+                source_file_key,
+                file_name,
+                check_number,
+                result["check_name"],
+                result["check_status"],
+                result.get("reason") or None,
+                result.get("details", ""),
+                dag_run_id,
+                checked_at,
+            )
+        )
+
+    if rows:
+        cursor.executemany(
+            "INSERT INTO actives_task1_validation_audit "
+            "(check_audit_id, validation_id, source_file_key, file_name, check_number, "
+            "check_name, check_status, reason, details, dag_run_id, checked_at) "
+            "VALUES (" + ", ".join(["%s"] * 11) + ")",
+            rows,
+        )
 
 
 def make_load_file_id(bucket_name: str, source_file_key: str, sha256: str) -> str:

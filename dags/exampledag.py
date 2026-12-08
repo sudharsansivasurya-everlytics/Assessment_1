@@ -4,6 +4,7 @@ import logging  # Lets each task write clear progress and count messages to Airf
 import sys
 import time  # Measure how long listing, history checks, and file processing take.
 from concurrent.futures import ThreadPoolExecutor  # Overlap slow MinIO reads for better batch throughput.
+from datetime import datetime as PythonDateTime, timezone
 from pathlib import Path
 
 DAGS_DIRECTORY = str(Path(__file__).resolve().parent)
@@ -11,14 +12,20 @@ if DAGS_DIRECTORY not in sys.path:
     sys.path.insert(0, DAGS_DIRECTORY)
 
 from airflow.exceptions import AirflowException  # Marks unresolved file I/O as a retryable task failure.
-from airflow.sdk import dag, task  # Use Airflow 3's public task APIs.
+from airflow.sdk import dag, get_current_context, task  # Use Airflow 3's public task APIs and runtime context helper.
 from pendulum import datetime  # Provide Airflow with a timezone-aware DAG start date.
 
 from file_validation import (  # Import the pure-Python checks that do not call MinIO themselves.
     FILENAME_PATTERN,
     incoming_sort_key,
     load_sequence_high_watermarks,
-    first_validation_failure,
+    validation_check_results,
+)
+from doris_connection import create_doris_client, is_doris_replica_unavailable
+from doris_loader import (
+    insert_task1_validation_checks,
+    make_file_validation_id,
+    upsert_file_validation_audit,
 )
 from minio_connection import create_minio_client  # Build a boto3 client from Airflow's minio_default connection.
 from minio_file_handler import (  # Import the small S3 operations used by the validation workflow.
@@ -45,7 +52,7 @@ def _prepare_landing_object(
     s3_client,
     bucket_name: str,
     object_info: dict,
-) -> tuple[int, str, str | None]:
+) -> tuple[int, str, str | None, list[dict]]:
     """Download and check one file; the main task applies duplicate/sequence rules in order."""
     source_key = object_info["Key"]
     file_stream = None
@@ -61,7 +68,7 @@ def _prepare_landing_object(
             bucket_name,
             source_key,
         )
-        format_reason = first_validation_failure(
+        format_reason, check_results = validation_check_results(
             source_key,
             object_size,
             file_stream,
@@ -72,7 +79,7 @@ def _prepare_landing_object(
             object_size,
             format_reason or "passed",
         )
-        return object_size, digest, format_reason
+        return object_size, digest, format_reason, check_results
     finally:
         if file_stream is not None:
             file_stream.close()  # Release the temporary spool before the ordered move decision.
@@ -81,7 +88,7 @@ def _prepare_landing_object(
 @dag(
     dag_id="actives_file_validation",  # This is the name to search for in Airflow's DAG list.
     description=(
-        "Validate Actives feed files in MinIO and route outcome files."
+        "Validate Actives feed files, audit validation results in Doris, and route outcome files."
     ),
     start_date=datetime(2025, 1, 1, tz="UTC"),  # Airflow will consider this DAG eligible to run from this date.
     schedule=None,  # Run only when a user triggers it manually.
@@ -171,6 +178,9 @@ def actives_file_validation():
             len(landing_objects),
             landing_file_count,
         )
+        context = get_current_context()
+        dag_run_id = context["dag_run"].run_id
+        attempt_number = context["ti"].try_number
         validated_objects = list_objects(
             s3_client,
             config["bucket_name"],
@@ -262,6 +272,8 @@ def actives_file_validation():
         # Sort by region and sequence so valid files are checked in feed order within each batch.
         ordered_objects = sorted(landing_objects, key=incoming_sort_key)
         worker_count = min(MAX_PARALLEL_FILE_PREPARATIONS, len(ordered_objects))
+        doris_connection = create_doris_client()
+        doris_cursor = doris_connection.cursor()
         pending_futures = {}
         next_to_submit = 0
 
@@ -279,6 +291,25 @@ def actives_file_validation():
             for index, object_info in enumerate(ordered_objects):
                 source_key = object_info["Key"]  # An S3 key is the full path of this object inside the bucket.
                 filename = source_key.rsplit("/", 1)[-1]
+                validation_id = make_file_validation_id(dag_run_id, attempt_number, source_key)
+                validation_started_at = PythonDateTime.now(timezone.utc).replace(tzinfo=None)
+                audit_record = {
+                    "validation_id": validation_id,
+                    "source_file_key": source_key,
+                    "file_name": filename,
+                    "file_size": int(object_info.get("Size", 0)),
+                    "sha256": None,
+                    "status": "PROCESSING",
+                    "rejection_reason": None,
+                    "destination_key": None,
+                    "dag_run_id": dag_run_id,
+                    "attempt_number": attempt_number,
+                    "started_at": validation_started_at,
+                    "completed_at": None,
+                    "error_message": None,
+                }
+                check_results = []
+                audit_checks_written = False
                 future = pending_futures.pop(index)
 
                 # Start the next download before waiting, keeping up to three independent reads in flight.
@@ -299,13 +330,39 @@ def actives_file_validation():
                 )
 
                 try:
-                    object_size, digest, reason = future.result()
+                    object_size, digest, reason, check_results = future.result()
+                    audit_record["file_size"] = object_size
+                    audit_record["sha256"] = digest
                     filename_match = FILENAME_PATTERN.fullmatch(filename)
 
                     # Duplicate and sequence rules run after all six file-format checks pass.
                     duplicate = reason is None and digest in processed_hashes_by_size.get(object_size, set())
-                    if duplicate:
-                        reason = "duplicate"
+                    if reason is None:
+                        check_results.append(
+                            {
+                                "check_number": 7,
+                                "check_name": "not_duplicate",
+                                "check_status": "FAIL" if duplicate else "PASS",
+                                "reason": "duplicate" if duplicate else "",
+                                "details": (
+                                    "Exact content already exists in processed history."
+                                    if duplicate
+                                    else "No exact content duplicate was found."
+                                ),
+                            }
+                        )
+                        if duplicate:
+                            reason = "duplicate"
+                    else:
+                        check_results.append(
+                            {
+                                "check_number": 7,
+                                "check_name": "not_duplicate",
+                                "check_status": "SKIPPED",
+                                "reason": "",
+                                "details": "Skipped after an earlier check failed.",
+                            }
+                        )
 
                     region = None
                     sequence = None
@@ -317,8 +374,30 @@ def actives_file_validation():
                     if reason is None and region is not None and sequence is not None:
                         previous_sequence = sequence_high_watermarks.get(region, -1)
                         sequence_invalid = sequence <= previous_sequence
+                        check_results.append(
+                            {
+                                "check_number": 8,
+                                "check_name": "sequence_order",
+                                "check_status": "FAIL" if sequence_invalid else "PASS",
+                                "reason": "sequence_invalid" if sequence_invalid else "",
+                                "details": (
+                                    f"Sequence={sequence}; previous high-watermark={previous_sequence} "
+                                    f"for region={region}."
+                                ),
+                            }
+                        )
                         if sequence_invalid:
                             reason = "sequence_invalid"
+                    else:
+                        check_results.append(
+                            {
+                                "check_number": 8,
+                                "check_name": "sequence_order",
+                                "check_status": "SKIPPED",
+                                "reason": "",
+                                "details": "Skipped after an earlier check failed or filename could not be parsed.",
+                            }
+                        )
 
                     relative_key = source_key[len(config["landing_prefix"]):]  # Keep nested folders below landing/.
                     if reason is None:
@@ -328,6 +407,20 @@ def actives_file_validation():
                         # Put rejected files in a folder named after the first rule they failed.
                         destination_key = f"{config['rejected_prefix']}{reason}/{relative_key}"
 
+                    audit_record["rejection_reason"] = reason
+                    audit_record["destination_key"] = destination_key
+                    upsert_file_validation_audit(doris_cursor, audit_record)
+                    insert_task1_validation_checks(
+                        doris_cursor,
+                        validation_id,
+                        source_key,
+                        filename,
+                        dag_run_id,
+                        check_results,
+                        validation_started_at,
+                    )
+                    audit_checks_written = True
+
                     moved_key = move_object(
                         s3_client,
                         config["bucket_name"],
@@ -336,6 +429,10 @@ def actives_file_validation():
                         digest,
                         config["validated_prefix"],
                     )
+                    audit_record["status"] = "VALIDATED" if reason is None else "REJECTED"
+                    audit_record["destination_key"] = moved_key
+                    audit_record["completed_at"] = PythonDateTime.now(timezone.utc).replace(tzinfo=None)
+                    upsert_file_validation_audit(doris_cursor, audit_record)
                     if reason is None:
                         validated_count += 1
                         LOGGER.info(
@@ -362,12 +459,77 @@ def actives_file_validation():
                         )
 
                 except Exception as error:  # Isolate service and file errors so one bad object does not stop the batch.
+                    if is_doris_replica_unavailable(error):
+                        try:
+                            doris_cursor.close()
+                        finally:
+                            doris_connection.close()
+                        raise AirflowException(
+                            "Doris cannot write the validation audit because the required replica has no live "
+                            "backend. Processing stopped at the first affected file. Restore the Doris backend "
+                            "or repair the table replica, then rerun this DAG."
+                        ) from error
+
                     processing_errors.append(source_key)
+                    audit_record["status"] = "ERROR"
+                    audit_record["error_message"] = str(error)[:2000]
+                    audit_record["completed_at"] = PythonDateTime.now(timezone.utc).replace(tzinfo=None)
+                    if not check_results:
+                        error_check_names = (
+                            "filename_pattern",
+                            "nonzero_size",
+                            "has_data_row",
+                            "readable_csv",
+                            "expected_header",
+                            "consistent_field_count",
+                            "not_duplicate",
+                            "sequence_order",
+                        )
+                        check_results = [
+                            {
+                                "check_number": number,
+                                "check_name": name,
+                                "check_status": "ERROR",
+                                "reason": "processing_error",
+                                "details": "File processing failed before this check could be audited.",
+                            }
+                            for number, name in enumerate(error_check_names, start=1)
+                        ]
+                    try:
+                        upsert_file_validation_audit(doris_cursor, audit_record)
+                        if not audit_checks_written:
+                            insert_task1_validation_checks(
+                                doris_cursor,
+                                validation_id,
+                                source_key,
+                                filename,
+                                dag_run_id,
+                                check_results,
+                                validation_started_at,
+                            )
+                    except Exception as audit_error:
+                        if is_doris_replica_unavailable(audit_error):
+                            try:
+                                doris_cursor.close()
+                            finally:
+                                doris_connection.close()
+                            raise AirflowException(
+                                "Doris cannot write the validation audit because the required replica has no "
+                                "live backend. Processing stopped at the first affected file. Restore the "
+                                "Doris backend or repair the table replica, then rerun this DAG."
+                            ) from audit_error
+                        LOGGER.exception(
+                            "Could not persist validation audit for file=%s",
+                            source_key,
+                        )
                     LOGGER.exception(
                         "Could not process file=%s; continuing with the remaining files: %s",
                         source_key,
                         error,
                     )
+
+        doris_cursor.close()
+        doris_connection.close()
 
         summary = {  # This dictionary becomes the XCom result passed to the two count tasks.
             "landing_files_seen": len(landing_objects),  # Count input objects found at the beginning of this run.

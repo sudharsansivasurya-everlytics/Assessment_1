@@ -111,19 +111,23 @@ Task 2: Doris raw-table loader
 
 Task 2 is a separate, manually triggered Airflow DAG named `actives_raw_table_loader`. It scans both Task 1 outcome prefixes. Validated files are parsed as the assessment's 46-column semicolon CSV feed (`.csv` and `.csv.gz`) and accepted rows go to `raw_actives_daily`. Rows with missing `iccid`, missing `customernumber`, or empty/zero `companyid` go to `raw_actives_daily_rejected` with the assessment reason code and original row values. Task 1 rejected files are also represented in `raw_actives_daily_rejected`: parseable files contribute each original row with a `FILE_REJECTED_<reason>` code, while unreadable files or files with a different header/row shape get one file-level record with `row_number=0`. A bad file is logged and isolated; the DAG continues through the remaining files, then raises so Airflow can retry failures.
 
-The Task 1 validation DAG validates and routes files in MinIO. The Task 2 loader creates and uses these tables in the Doris database selected by the Airflow connection:
+The Task 1 validation DAG validates and routes files in MinIO and records file outcomes and individual checks in Doris. The Task 2 loader creates and uses these tables in the Doris database selected by the Airflow connection:
 
 | Table | Purpose |
 | --- | --- |
+| `actives_file_validation_audit` | Latest outcome for each source file, including status, rejection reason, routing destination, and checksum. |
+| `actives_task1_validation_audit` | One row for each ordered Task 1 file rule, including pass, fail, skip, or processing error. |
 | `actives_file_load_audit` | Durable file-level load status, row counts, checksum, and retry/idempotency key. |
 | `raw_actives_daily` | Accepted feed rows with source filename and UTC `loaded_at`. |
 | `raw_actives_daily_rejected` | Task 2 row rejects and Task 1 rejected-file rows or file-level records, using the requested raw-column list. |
 
+`actives_file_validation_audit` uses the requested `file_name`, `status`, `reject_reason`, `region`, `instance_num`, `sequence_num`, `file_timestamp`, `content_sha256`, `file_size_bytes`, `source_key`, `destination_key`, `details`, and `processed_a` columns. `processed_a` stores the latest audit update time. The table keeps the latest outcome per file name.
+
 ### Doris connection
 
-The local `airflow_settings.yaml` defines `doris_default` from the provided connection sheet: host `34.130.209.7`, mapped MySQL-client port `31545`, username `root`, an empty password because the sheet leaves that field blank, and Schema `SSS_assessment_db`. Doris rejected `SSS assessment db` as an invalid database name, so spaces are replaced with underscores. The connection creates this database with `CREATE DATABASE IF NOT EXISTS` before selecting it. The account needs permission to create the database and three Task 2 tables and insert/update their rows. Doris accepts MySQL protocol clients (the FE's default in-cluster query port is `9030`); this project uses PyMySQL. The dependency is in `requirements.txt`, so rebuild/restart the Astro environment after changing requirements.
+The local `airflow_settings.yaml` defines `doris_default` from the provided connection sheet: host `34.130.209.7`, mapped MySQL-client port `31545`, username `root`, an empty password because the sheet leaves that field blank, and Schema `SSS_assessment_db`. Doris rejected `SSS assessment db` as an invalid database name, so spaces are replaced with underscores. The connection creates this database with `CREATE DATABASE IF NOT EXISTS` before selecting it. The account needs permission to create the database and five tables and insert/update their rows. Doris accepts MySQL protocol clients (the FE's default in-cluster query port is `9030`); this project uses PyMySQL. The dependency is in `requirements.txt`, so rebuild/restart the Astro environment after changing requirements.
 
-The manually triggered Task 2 loader DAG has an `ensure_doris_tables` task that applies [include/doris_tables.sql](include/doris_tables.sql) with `CREATE TABLE IF NOT EXISTS`. Task 1 does not need Doris; trigger the loader once to create its tables, then run validation and trigger the loader again to load the outcomes. The tables use one replica, matching the assessment's supplied DDL; change that property in the SQL file if the cluster requires a different replication count. Doris requires unique-key columns at the start of a table definition, so `iccid` is first in the raw table while all assessment fields remain available by name.
+The manually triggered Task 2 loader DAG has an `ensure_doris_tables` task that applies [include/doris_tables.sql](include/doris_tables.sql) with `CREATE TABLE IF NOT EXISTS`. Run it before the validation DAG the first time, because Task 1 writes validation audit records directly to Doris. The tables use one replica, matching the assessment's supplied DDL; change that property in the SQL file if the cluster requires a different replication count. Doris requires unique-key columns at the start of a table definition, so `iccid` is first in the raw table while all assessment fields remain available by name.
 
 ### Ordered Doris results
 

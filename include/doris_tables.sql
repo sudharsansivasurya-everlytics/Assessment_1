@@ -1,5 +1,41 @@
--- Tables used by the Actives Task 2 loading DAG.
+-- Tables used by the Actives validation and loading DAGs.
 -- The target database is selected by the Airflow connection `doris_default`.
+
+CREATE TABLE IF NOT EXISTS actives_file_validation_audit (
+    file_name           VARCHAR(255) NOT NULL,
+    status              VARCHAR(24),
+    reject_reason       VARCHAR(64),
+    region              VARCHAR(64),
+    instance_num        VARCHAR(32),
+    sequence_num        VARCHAR(64),
+    file_timestamp      DATETIME,
+    content_sha256      CHAR(64),
+    file_size_bytes     BIGINT,
+    source_key          VARCHAR(1024),
+    destination_key     VARCHAR(1024),
+    details             VARCHAR(2000),
+    processed_a         DATETIME
+)
+UNIQUE KEY(file_name)
+DISTRIBUTED BY HASH(file_name) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+
+CREATE TABLE IF NOT EXISTS actives_task1_validation_audit (
+    check_audit_id       CHAR(64) NOT NULL,
+    validation_id        CHAR(64) NOT NULL,
+    source_file_key      VARCHAR(1024),
+    file_name             VARCHAR(255),
+    check_number          INT,
+    check_name            VARCHAR(64),
+    check_status          VARCHAR(16),
+    reason                VARCHAR(64),
+    details               VARCHAR(1000),
+    dag_run_id            VARCHAR(255),
+    checked_at            DATETIME
+)
+UNIQUE KEY(check_audit_id)
+DISTRIBUTED BY HASH(check_audit_id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
 
 CREATE TABLE IF NOT EXISTS actives_file_load_audit (
     file_id                 CHAR(64) NOT NULL,

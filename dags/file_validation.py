@@ -140,13 +140,53 @@ def first_validation_failure(
     file_stream: BinaryIO,
 ) -> str | None:
     """Return the first failed assessment rule, or None when the file passes format checks."""
+    reason, _ = validation_check_results(object_key, object_size, file_stream)
+    return reason
+
+
+def validation_check_results(
+    object_key: str,
+    object_size: int,
+    file_stream: BinaryIO,
+) -> tuple[str | None, list[dict[str, str | int]]]:
+    """Return the first format failure and results for checks 1 through 6."""
     filename = object_key.rsplit("/", 1)[-1]  # Validate only the filename, not any parent folder names.
+    results: list[dict[str, str | int]] = []
+
+    def record(number: int, name: str, status: str, reason: str | None, details: str) -> None:
+        results.append(
+            {
+                "check_number": number,
+                "check_name": name,
+                "check_status": status,
+                "reason": reason or "",
+                "details": details,
+            }
+        )
+
+    def skip_remaining(start: int) -> None:
+        names = (
+            "filename_pattern",
+            "nonzero_size",
+            "has_data_row",
+            "readable_csv",
+            "expected_header",
+            "consistent_field_count",
+        )
+        for number in range(start, len(names) + 1):
+            record(number, names[number - 1], "SKIPPED", None, "Skipped after an earlier check failed.")
 
     if FILENAME_PATTERN.fullmatch(filename) is None:
-        return "pattern_mismatch"
+        record(1, "filename_pattern", "FAIL", "pattern_mismatch", "Filename does not match the required pattern.")
+        skip_remaining(2)
+        return "pattern_mismatch", results
+    record(1, "filename_pattern", "PASS", None, "Filename matches the required pattern.")
 
     if object_size == 0:
-        return "zero_size"
+        record(2, "nonzero_size", "FAIL", "zero_size", "File contains zero bytes.")
+        skip_remaining(3)
+        return "zero_size", results
+    record(2, "nonzero_size", "PASS", None, f"File contains {object_size} bytes.")
 
     # Parse enough of the file to find a data row (rule 3); unreadable text or broken gzip is rule 4.
     try:
@@ -162,21 +202,33 @@ def first_validation_failure(
         zlib.error,
         _NotTextFormat,
     ):
-        return "not_text_format"
+        record(3, "has_data_row", "SKIPPED", None, "Could not count rows because the file could not be parsed.")
+        record(4, "readable_csv", "FAIL", "not_text_format", "File is not readable UTF-8 CSV or valid gzip data.")
+        skip_remaining(5)
+        return "not_text_format", results
 
     # Rule 3: a validly readable file must contain at least one data row after its header.
     if data_row_count == 0:
-        return "header_only"
+        record(3, "has_data_row", "FAIL", "header_only", "No data rows were found below the header.")
+        skip_remaining(4)
+        return "header_only", results
+    record(3, "has_data_row", "PASS", None, f"Found {data_row_count} data rows.")
+    record(4, "readable_csv", "PASS", None, "File is readable UTF-8 CSV or valid gzip data.")
 
     # Rule 5: reject a missing, extra, misspelled, or out-of-order header column.
     if header != list(EXPECTED_COLUMNS):
-        return "invalid_column_count"
+        record(5, "expected_header", "FAIL", "invalid_column_count", "Header does not exactly match the 46 expected columns.")
+        skip_remaining(6)
+        return "invalid_column_count", results
+    record(5, "expected_header", "PASS", None, "Header matches all 46 expected columns in order.")
 
     # Rule 6: also reject any data record whose number of fields differs from its header.
     if wrong_field_count:
-        return "invalid_column_count"
+        record(6, "consistent_field_count", "FAIL", "invalid_column_count", "At least one data row has a different field count from the header.")
+        return "invalid_column_count", results
+    record(6, "consistent_field_count", "PASS", None, "All data rows have the same field count as the header.")
 
-    return None
+    return None, results
 
 
 def incoming_sort_key(object_info: dict) -> tuple:
