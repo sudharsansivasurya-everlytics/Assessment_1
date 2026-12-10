@@ -140,3 +140,20 @@ Doris does not guarantee row order unless a query uses `ORDER BY`. The raw table
 - The loader stores the source filename (basename) in both raw tables' `file_name` columns, matching the requested rejected-row layout. For rejected rows it records the specific row rule (`NULL_OR_EMPTY_ICCID`, `NULL_OR_EMPTY_CUSTOMER_NUMBER`, or `NULL_OR_ZERO_COMPANY_ID`) when applicable; otherwise a Task 1 rejected file retains its file-level reason. It checks required fields after trimming whitespace and trims ICCID before loading. Other feed values stay as supplied.
 - `actives_file_load_audit.file_id` is a SHA-256 identity of the bucket, object key, and file contents. A `SUCCEEDED` file is skipped on reruns. Partial writes are safe to retry because raw rows and rejected rows have deterministic unique keys.
 - `loaded_at` and audit timestamps are UTC. A non-empty, nonnumeric `companyid` is retained; only empty or numerically zero values are rejected.
+
+## Automatic OpenMetadata sync
+
+`openmetadata_airflow_metadata_sync` refreshes the `assessment_airflow_local` pipeline service after every successful `end_to_end_etl_working_dag` run, using the OpenMetadata ingestion image that matches the server's 2.0.0 version. It imports only `end_to_end_etl_working_dag`. The ETL DAG triggers the sync after the raw-table load succeeds; failed ETL runs do not trigger metadata ingestion.
+
+This local Astro setup runs the ingestion image through Docker. `docker-compose.override.yml` mounts the Docker socket into the scheduler; this gives Airflow scheduler tasks control of the local Docker daemon. Keep this setup in a trusted local development environment and do not deploy the socket mount to a shared or production Airflow scheduler.
+
+Before unpausing the sync DAG:
+
+1. The current OpenMetadata address uses HTTP. This project can use it as configured, but the bot token will be sent without transport encryption. Prefer HTTPS when the server endpoint supports it.
+2. In OpenMetadata, create or select an ingestion bot and generate its JWT token. See [OpenMetadata authentication](https://docs.open-metadata.org/v1.12.x/api-reference/authentication).
+3. In the local Airflow UI, open **Admin > Connections** and add:
+   - Update the existing `openmetadata_default` connection to use the OpenMetadata API URL (currently `http://34.130.209.7:32712/api`) and put the bot JWT in **Password**.
+   - `assessment_airflow_source`, connection type **HTTP**, host `http://host.docker.internal:8080`, and the local Airflow API username and password in **Login** and **Password**. The default local credentials are `admin` / `admin` unless changed.
+4. Rebuild/restart the local Astro environment after changing `requirements.txt`. The sync DAG has no time schedule; the ETL DAG triggers it after each successful run.
+
+The scheduler needs Docker Desktop running, and the local Airflow environment needs to stay up for scheduled runs to occur. OpenMetadata's own remote scheduler cannot reach this workstation's local Airflow endpoint; this DAG runs the matching OpenMetadata connector alongside the project Airflow instead.

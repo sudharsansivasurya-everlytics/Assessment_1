@@ -13,6 +13,7 @@ if DAGS_DIRECTORY not in sys.path:
 
 from airflow.exceptions import AirflowException  # Marks unresolved file I/O as a retryable task failure.
 from airflow.sdk import dag, get_current_context, task  # Use Airflow 3's public task APIs and runtime context helper.
+from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
 from pendulum import datetime  # Provide Airflow with a timezone-aware DAG start date.
 
 from file_validation import (  # Import the pure-Python checks that do not call MinIO themselves.
@@ -577,10 +578,17 @@ def end_to_end_etl_working_dag():
     validation_summary = validate_and_reject(landing_file_count)  # Validate before loading.
     verified_count = report_verified_count(validation_summary)
     rejected_count = report_rejected_count(validation_summary)
-    add_raw_table_loader_task(
+    load_raw_table = add_raw_table_loader_task(
         tables_ready,
         upstream_tasks=(verified_count, rejected_count),
     )
+    sync_openmetadata = TriggerDagRunOperator(
+        task_id="trigger_openmetadata_metadata_sync",
+        trigger_dag_id="openmetadata_airflow_metadata_sync",
+        wait_for_completion=False,
+        reset_dag_run=True,
+    )
+    load_raw_table >> sync_openmetadata
 
 
 end_to_end_etl_working_dag_instance = end_to_end_etl_working_dag()
