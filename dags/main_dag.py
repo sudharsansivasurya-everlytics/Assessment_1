@@ -587,6 +587,7 @@ def end_to_end_etl_working_dag():
         trigger_dag_id="openmetadata_airflow_metadata_sync",
         wait_for_completion=False,
         reset_dag_run=True,
+        trigger_rule="all_done",
     )
     load_raw_table >> sync_openmetadata
 

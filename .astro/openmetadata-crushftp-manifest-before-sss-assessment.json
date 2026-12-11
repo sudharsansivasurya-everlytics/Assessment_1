@@ -1,0 +1,33 @@
+{
+  "entries": [
+    {
+      "dataPath": "mediation/landing",
+      "unstructuredData": true,
+      "containerName": "crushftp"
+    },
+    {
+      "dataPath": "mediation/mahmood/validated",
+      "structureFormat": "csv",
+      "separator": ";",
+      "isPartitioned": false,
+      "containerName": "crushftp"
+    },
+    {
+      "dataPath": "mediation/mahmood/rejected",
+      "unstructuredData": true,
+      "containerName": "crushftp"
+    },
+    {
+      "dataPath": "mediation/sreeja/validated",
+      "structureFormat": "csv",
+      "separator": ";",
+      "isPartitioned": false,
+      "containerName": "crushftp"
+    },
+    {
+      "dataPath": "mediation/sreeja/rejected",
+      "unstructuredData": true,
+      "containerName": "crushftp"
+    }
+  ]
+}

@@ -143,17 +143,27 @@ Doris does not guarantee row order unless a query uses `ORDER BY`. The raw table
 
 ## Automatic OpenMetadata sync
 
-`openmetadata_airflow_metadata_sync` refreshes the `assessment_airflow_local` pipeline service after every successful `end_to_end_etl_working_dag` run, using the OpenMetadata ingestion image that matches the server's 2.0.0 version. It imports only `end_to_end_etl_working_dag`. The ETL DAG triggers the sync after the raw-table load succeeds; failed ETL runs do not trigger metadata ingestion.
+`openmetadata_airflow_metadata_sync` refreshes the `assessment_airflow_local` Airflow pipeline service, Doris database metadata, and MinIO storage metadata after every `end_to_end_etl_working_dag` run. Doris uses the database selected by `doris_default`. The MinIO sync is limited to the `crushftp` bucket selected by the Task 1 configuration. On first run, the sync DAG creates `assessment_doris` and `assessment_minio` services through the OpenMetadata API, bypassing the broken Doris UI Test Connection workflow. The MinIO service is registered as an S3 storage service because OpenMetadata 2.0.0 provides an S3 connector for S3-compatible endpoints.
 
-This local Astro setup runs the ingestion image through Docker. `docker-compose.override.yml` mounts the Docker socket into the scheduler; this gives Airflow scheduler tasks control of the local Docker daemon. Keep this setup in a trusted local development environment and do not deploy the socket mount to a shared or production Airflow scheduler.
+The `crushftp/openmetadata.json` manifest describes seven containers: `mediation/landing`, the `mahmood` and `sreeja` validated/rejected paths, and `mediation/SSS Assessment 1/validated` plus `mediation/SSS Assessment 1/rejected`. The SSS Assessment 1 validated path is described as semicolon-delimited CSV; the rejected path is unstructured data. MinIO does not provide AWS CloudWatch metrics. The OpenMetadata 2.0.0 S3 connector logs metric lookup warnings and records bucket object counts and sizes as zero, while continuing to ingest bucket and manifest metadata.
 
-Before unpausing the sync DAG:
+The Doris and MinIO workflows use the local compatibility image `openmetadata/ingestion:2.0.0-doris-test-compat`, which must be available to the Docker daemon used by this local Astro project. Build it with:
+
+```powershell
+docker build --build-arg RUNTIME_USER=airflow `
+  -t openmetadata/ingestion:2.0.0-doris-test-compat `
+  .\openmetadata-doris-compat
+```
+
+This local Astro setup runs ingestion images through Docker. `docker-compose.override.yml` mounts the Docker socket into the scheduler; this gives Airflow scheduler tasks control of the local Docker daemon. Keep this setup in a trusted local development environment and do not deploy the socket mount to a shared or production Airflow scheduler.
+
+Before triggering the ETL DAG:
 
 1. The current OpenMetadata address uses HTTP. This project can use it as configured, but the bot token will be sent without transport encryption. Prefer HTTPS when the server endpoint supports it.
 2. In OpenMetadata, create or select an ingestion bot and generate its JWT token. See [OpenMetadata authentication](https://docs.open-metadata.org/v1.12.x/api-reference/authentication).
-3. In the local Airflow UI, open **Admin > Connections** and add:
-   - Update the existing `openmetadata_default` connection to use the OpenMetadata API URL (currently `http://34.130.209.7:32712/api`) and put the bot JWT in **Password**.
-   - `assessment_airflow_source`, connection type **HTTP**, host `http://host.docker.internal:8080`, and the local Airflow API username and password in **Login** and **Password**. The default local credentials are `admin` / `admin` unless changed.
-4. Rebuild/restart the local Astro environment after changing `requirements.txt`. The sync DAG has no time schedule; the ETL DAG triggers it after each successful run.
+3. In the local Airflow UI, open **Admin > Connections** and create `openmetadata_default` if it is missing. Set the connection type to **HTTP**, Host to `http://34.130.209.7:32712/api`, and the bot JWT in **Password**. The bot must be allowed to create database/storage services and ingest metadata.
+4. Keep `doris_default` and `minio_default` configured with their existing endpoints and credentials. The sync reads both connections at task runtime; their credentials are not stored in the DAG code.
+5. Keep `assessment_airflow_source` configured for the existing Airflow pipeline sync: connection type **HTTP**, host `http://host.docker.internal:8080`, and the local Airflow API username/password in **Login** and **Password**.
+6. Rebuild/restart the local Astro environment so the providers and DAG changes are loaded. The sync DAG has no independent time schedule; the ETL DAG triggers it after every run.
 
-The scheduler needs Docker Desktop running, and the local Airflow environment needs to stay up for scheduled runs to occur. OpenMetadata's own remote scheduler cannot reach this workstation's local Airflow endpoint; this DAG runs the matching OpenMetadata connector alongside the project Airflow instead.
+Docker Desktop and the local Airflow environment must be running when you trigger the ETL DAG. OpenMetadata's remote scheduler cannot reach this workstation's local Airflow endpoint; this project runs the matching OpenMetadata connectors alongside the local Airflow instance.
